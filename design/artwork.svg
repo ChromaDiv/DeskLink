@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<!-- Artwork only: macOS adds its own background. Same graphite display as DeskReach; the ember screen is the remote desktop. -->
+  <defs>
+    <linearGradient id="frame" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4A505A"/><stop offset="1" stop-color="#1B1E23"/></linearGradient>
+    <linearGradient id="screen" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#343A44"/><stop offset="1" stop-color="#0F1115"/></linearGradient>
+    <linearGradient id="ember" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FFB48A"/><stop offset=".45" stop-color="#FF7A45"/><stop offset="1" stop-color="#D9481A"/></linearGradient>
+  </defs>
+  <path d="M334 640 h132 l26 92 h-184 z" fill="#B9BEC7"/>
+  <rect x="268" y="724" width="264" height="26" rx="13" fill="#B9BEC7"/>
+  <rect x="86" y="170" width="700" height="484" rx="54" fill="url(#frame)"/>
+  <rect x="108" y="192" width="656" height="440" rx="35" fill="url(#screen)"/>
+  <path d="M640 806 h112 l20 62 h-152 z" fill="#B9BEC7"/>
+  <rect x="592" y="858" width="208" height="24" rx="12" fill="#B9BEC7"/>
+  <rect x="434" y="420" width="524" height="398" rx="54" fill="url(#frame)"/>
+  <rect x="456" y="442" width="480" height="354" rx="35" fill="url(#ember)"/>
+  <path d="M640 548 l0 150 38 -34 26 58 34 -15 -26 -57 50 -4 z" fill="#FFFFFF" stroke="#7A2408" stroke-opacity=".35" stroke-width="8" stroke-linejoin="round"/>
+</svg>

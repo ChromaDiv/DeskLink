@@ -1,0 +1,22 @@
+{
+  "groups" : [
+    {
+      "layers" : [
+        { "image-name" : "pointer.svg", "name" : "pointer" },
+        { "image-name" : "front.svg", "name" : "front" }
+      ],
+      "shadow" : { "kind" : "neutral", "opacity" : 0.5 },
+      "translucency" : { "enabled" : true, "value" : 0.4 }
+    },
+    {
+      "layers" : [
+        { "image-name" : "back.svg", "name" : "back" }
+      ],
+      "shadow" : { "kind" : "neutral", "opacity" : 0.5 },
+      "translucency" : { "enabled" : true, "value" : 0.4 }
+    }
+  ],
+  "supported-platforms" : {
+    "squares" : [ "macOS" ]
+  }
+}

@@ -1,0 +1,281 @@
+#!/usr/bin/python3 -I
+"""desklink: finds, starts and ends desktops on this computer. The Mac app runs it over SSH, as you.
+
+  desklink info                    JSON: desktops running, what can be started
+  desklink new WIDTHxHEIGHT [cmd]  start a virtual desktop (or just one program), print its display
+  desklink end :N                  end a virtual desktop DeskLink started
+  desklink attach :N|wayland       stream a display over stdin/stdout
+  desklink unlock                  unlock this user's locked main screen
+  desklink ls FOLDER               JSON: what is in a folder
+"""
+import fcntl, glob, json, os, re, shutil, signal, socket, subprocess, sys, time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+STREAM = os.path.join(HERE, "desklink-stream")
+STATE = os.path.expanduser("~/.local/state/desklink")
+MAX_SIZE = (5120, 2880)  # the most a virtual desktop can be resized to
+DESKTOPS = [("Xfce", "startxfce4"), ("MATE", "mate-session"), ("LXQt", "startlxqt"), ("Cinnamon", "cinnamon-session"),
+            ("KDE Plasma", "startplasma-x11"), ("Openbox", "openbox-session")]
+
+
+def read(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return b""
+
+
+def session_file(n):
+    return os.path.join(STATE, f"{n}.json")
+
+
+def ours(n):
+    """The virtual desktop we started on display n, if it still runs."""
+    try:
+        s = json.loads(read(session_file(n)))
+    except ValueError:
+        return None
+    if b"Xvfb" in read(f"/proc/{s['pid']}/cmdline") and f":{n}".encode() in read(f"/proc/{s['pid']}/cmdline").split(b"\0"):
+        return s
+    for f in (session_file(n), os.path.join(STATE, f"{n}.xauth")):
+        if os.path.exists(f):
+            os.unlink(f)
+    return None
+
+
+def environments():
+    """DISPLAY number -> environment of one of our processes in it (tells us its XAUTHORITY)."""
+    found, wayland = {}, False
+    for path in glob.glob("/proc/[0-9]*/environ"):
+        env = dict(kv.split("=", 1) for kv in read(path).decode(errors="replace").split("\0") if "=" in kv)
+        wayland |= env.get("WAYLAND_DISPLAY", "none") != "none"
+        m = re.fullmatch(r":(\d+)(\.\d+)?", env.get("DISPLAY", ""))
+        if m and (int(m[1]) not in found or "XAUTHORITY" in env):
+            found[int(m[1])] = env
+    return found, wayland
+
+
+def x_env(n, envs):
+    env = dict(os.environ, DISPLAY=f":{n}")
+    if ours(n):
+        env["XAUTHORITY"] = os.path.join(STATE, f"{n}.xauth")
+    elif envs.get(n, {}).get("XAUTHORITY"):
+        env["XAUTHORITY"] = envs[n]["XAUTHORITY"]
+    env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    return env
+
+
+def gnome():
+    """Environment of this user's GNOME Wayland session, or None. (GNOME itself holds the bus and Xwayland's address.)"""
+    uid = os.getuid()
+    shells = [os.path.dirname(p) for p in glob.glob("/proc/[0-9]*/cmdline")
+              if os.path.basename(read(p).split(b"\0")[0].decode(errors="replace")) == "gnome-shell" and os.stat(p).st_uid == uid]
+    if not shells:
+        return None
+    env = dict(os.environ, XDG_RUNTIME_DIR=f"/run/user/{uid}")
+    env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path=/run/user/{uid}/bus")
+    # Programs started by GNOME know Xwayland's display; the shell's own environment doesn't.
+    r = subprocess.run(["systemctl", "--user", "show-environment"], env=env, capture_output=True, text=True).stdout
+    for line in r.splitlines():
+        k, _, v = line.partition("=")
+        if k in ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY"):
+            env[k] = v
+    return env
+
+
+def main_session():
+    """(id, locked) of this user's session on the computer's own screen."""
+    r = subprocess.run(["loginctl", "list-sessions", "--no-legend"], capture_output=True, text=True).stdout
+    for line in r.splitlines():
+        sid = line.split()[0]
+        p = dict(l.partition("=")[::2] for l in subprocess.run(["loginctl", "show-session", sid], capture_output=True, text=True).stdout.splitlines())
+        if p.get("User") == str(os.getuid()) and p.get("Type") in ("wayland", "x11") and p.get("Class") == "user" and p.get("Seat"):
+            return sid, p.get("LockedHint") == "yes"
+    return "", False
+
+
+def x_servers():
+    """Display number -> command line of the X server behind it."""
+    servers = {}
+    for path in glob.glob("/proc/[0-9]*/cmdline"):
+        args = read(path).decode(errors="replace").split("\0")
+        if re.fullmatch(r"X(org|vfb|wayland|vnc|tigervnc)?", os.path.basename(args[0])):
+            for a in args[1:]:
+                if re.fullmatch(r":\d+", a):
+                    servers[int(a[1:])] = " ".join(args)
+    return servers
+
+
+def info():
+    envs, wayland = environments()
+    servers = x_servers()
+    sessions, probes = [], []
+    _, locked = main_session()
+    env = gnome()
+    if env:
+        r = subprocess.run([STREAM, "--probe", "wayland"], env=env, capture_output=True, text=True)
+        if r.returncode == 0:
+            sessions.append({"display": "wayland", "kind": "physical", "name": "Main screen", "started": 0, "locked": locked, **json.loads("{" + r.stdout + "}")})
+    for sock in glob.glob("/tmp/.X11-unix/X*"):
+        num = os.path.basename(sock)[1:]
+        if num.isdigit() and int(num) in servers and "Xwayland" not in servers[int(num)]:
+            n = int(num)
+            probes.append((n, subprocess.Popen([STREAM, "--probe", f":{n}"], env=x_env(n, envs), stdout=subprocess.PIPE,
+                                               stderr=subprocess.DEVNULL, text=True)))
+    for n, p in sorted(probes, key=lambda x: x[0]):
+        out = p.communicate()[0]
+        if p.returncode or not out:
+            continue  # someone else's desktop
+        s, cmd = ours(n), servers[n]
+        kind = "virtual" if s else "xrdp" if "xrdp" in cmd else "physical" if re.search(r"\bvt\d|-seat", cmd) else "other"
+        name = {"virtual": s and s["name"], "xrdp": "Remote Desktop session", "physical": "Main screen", "other": "X session"}[kind]
+        sessions.append({"display": f":{n}", "kind": kind, "name": name, "started": s["started"] if s else 0,
+                         "locked": False, **json.loads("{" + out + "}")})
+    mac = ""
+    for route in read("/proc/net/route").decode().splitlines()[1:]:
+        f = route.split()
+        if f[1] == "00000000":
+            mac = read(f"/sys/class/net/{f[0]}/address").decode().strip()
+            break
+    release = dict(l.split("=", 1) for l in read("/etc/os-release").decode().splitlines() if "=" in l)
+    print(json.dumps({"version": 2, "host": socket.gethostname(), "os": release.get("PRETTY_NAME", "Linux").strip('"'), "mac": mac,
+                      "desktops": [n for n, c in DESKTOPS if shutil.which(c)] if shutil.which("Xvfb") else [],
+                      "wayland": wayland, "sessions": sessions}))
+
+
+def new(size, command):
+    m = re.fullmatch(r"(\d{3,4})x(\d{3,4})", size)
+    if not m:
+        sys.exit("desklink: size must look like 1920x1080")
+    w, h = min(int(m[1]), MAX_SIZE[0]), min(int(m[2]), MAX_SIZE[1])
+    name = command or next((n for n, c in DESKTOPS if shutil.which(c)), None)
+    # A lone program still needs a window manager, or it gets no keyboard focus.
+    wm = next((c for c in ("xfwm4", "marco", "openbox", "kwin_x11", "metacity") if shutil.which(c)), None)
+    run = ["sh", "-c", (f"{wm} & sleep 1; " if wm else "") + command] if command else next(([c] for _, c in DESKTOPS if shutil.which(c)), None)
+    if not run or not shutil.which("Xvfb"):
+        sys.exit("desklink: no desktop to start. Run Set up from the Mac app.")
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    lock = open(os.path.join(STATE, "lock"), "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    n = next(i for i in range(20, 100) if not os.path.exists(f"/tmp/.X11-unix/X{i}") and not os.path.exists(f"/tmp/.X{i}-lock"))
+    auth = os.path.join(STATE, f"{n}.xauth")
+    old = os.umask(0o077)
+    open(auth, "w").close()
+    subprocess.run(["xauth", "-f", auth, "source", "-"], input=f"add :{n} . {os.urandom(16).hex()}\n", text=True, check=True, capture_output=True)
+    log = open(os.path.join(STATE, f"{n}.log"), "w")
+    os.umask(old)
+    detached = dict(stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    x = subprocess.Popen(["Xvfb", f":{n}", "-screen", "0", f"{MAX_SIZE[0]}x{MAX_SIZE[1]}x24", "-auth", auth, "-nolisten", "tcp",
+                          "-noreset", "-dpi", "96", "+extension", "RANDR", "+extension", "DAMAGE"], **detached)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SSH_") and k not in ("WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS")}
+    env.update(DISPLAY=f":{n}", XAUTHORITY=auth, XDG_SESSION_TYPE="x11", XDG_RUNTIME_DIR=f"/run/user/{os.getuid()}")
+    # Without these, programs look for a Wayland socket first and open on the main screen of whoever is logged in there.
+    env.update(GDK_BACKEND="x11", QT_QPA_PLATFORM="xcb", WAYLAND_DISPLAY="none")
+    for _ in range(100):
+        if x.poll() is not None:
+            sys.exit("desklink: the virtual screen did not start; see " + log.name)
+        if subprocess.run([STREAM, "--probe", f":{n}"], env=env, capture_output=True).returncode == 0:
+            break
+        time.sleep(0.05)
+    subprocess.run([STREAM, "--resize", f"{w}x{h}", f":{n}"], env=env)
+    # Its own D-Bus, so several desktops of one user don't get in each other's way.
+    desk = subprocess.Popen((["dbus-run-session", "--"] if shutil.which("dbus-run-session") else []) + run, env=env,
+                            cwd=os.path.expanduser("~"), **detached)
+    with open(session_file(n), "w") as f:
+        json.dump({"pid": x.pid, "desk": desk.pid, "name": name, "started": int(time.time())}, f)
+    # When the desktop logs out, its screen goes too.
+    if os.fork() == 0:
+        os.setsid()
+        for fd, mode in ((0, os.O_RDONLY), (1, os.O_WRONLY), (2, os.O_WRONLY)):
+            os.dup2(os.open(os.devnull, mode), fd)
+        lock.close()
+        while ours(n) and os.path.exists(f"/proc/{desk.pid}"):
+            time.sleep(2)
+        if ours(n):
+            os.kill(x.pid, signal.SIGTERM)
+        os._exit(0)
+    print(f":{n}")
+
+
+def end(n):
+    s = ours(n)
+    if not s:
+        sys.exit(f"desklink: :{n} is not a desktop DeskLink started")
+    if os.path.exists(f"/proc/{s['desk']}") and os.getpgid(s["desk"]) == s["desk"]:
+        os.killpg(s["desk"], signal.SIGTERM)
+        for _ in range(30):
+            if not os.path.exists(f"/proc/{s['desk']}"):
+                break
+            time.sleep(0.1)
+    try:
+        os.kill(s["pid"], signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+
+
+def unlock():
+    sid, _ = main_session()
+    if not sid or subprocess.run(["loginctl", "unlock-session", sid]).returncode:
+        sys.exit("desklink: could not unlock the screen")
+    for _ in range(50):  # GNOME refuses screen sharing until it has really unlocked
+        if not main_session()[1]:
+            break
+        time.sleep(0.1)
+
+
+def attach_gnome():
+    env = gnome()
+    sid, locked = main_session()
+    if not env:
+        sys.exit("desklink: nobody is logged in to the main screen")
+    if locked:
+        sys.exit("desklink: The main screen is locked. Open it from the list of computers to unlock it.")
+    os.execve(STREAM, [STREAM, "wayland"], dict(env, DESKLINK_SESSION=sid))
+
+
+def attach(n):
+    envs, _ = environments()
+    env = dict(x_env(n, envs), DESKLINK_SESSION=main_session()[0])
+    os.execve(STREAM, [STREAM, f":{n}"], env)
+
+
+def ls(path):
+    path = os.path.realpath(os.path.expanduser(path))
+    entries = []
+    try:
+        for e in os.scandir(path):
+            if e.name.startswith("."):
+                continue
+            try:
+                entries.append({"name": e.name, "dir": e.is_dir(), "size": e.stat().st_size})
+            except OSError:  # a broken link
+                pass
+    except OSError as e:
+        sys.exit(f"desklink: {e.strerror}: {path}")
+    entries.sort(key=lambda e: (not e["dir"], e["name"].lower()))
+    print(json.dumps({"path": path, "entries": entries}))
+
+
+def main():
+    a = sys.argv[1:]
+    num = int(a[1][1:]) if len(a) > 1 and re.fullmatch(r":\d+", a[1]) else None
+    if a[:1] == ["info"]:
+        info()
+    elif a[:1] == ["new"] and len(a) in (2, 3):
+        new(a[1], a[2] if len(a) == 3 else None)
+    elif a[:1] == ["ls"] and len(a) == 2:
+        ls(a[1])
+    elif a[:1] == ["end"] and num is not None:
+        end(num)
+    elif a == ["attach", "wayland"]:
+        attach_gnome()
+    elif a == ["unlock"]:
+        unlock()
+    elif a[:1] == ["attach"] and num is not None:
+        attach(num)
+    else:
+        sys.exit(__doc__)
+
+
+main()
